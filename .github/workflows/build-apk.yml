@@ -1,0 +1,131 @@
+name: KELVO Exchange 8.6.9 Android
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kelvo-exchange-869-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-and-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - name: دریافت سورس
+        uses: actions/checkout@v4
+
+      - name: راه‌اندازی Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: راه‌اندازی Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+          cache-dependency-path: legacy_kivy/requirements.txt
+
+      - name: نصب Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: نصب پلتفرم و ابزارهای اندروید
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager --install "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+
+      - name: راه‌اندازی Gradle 8.13
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.13'
+
+      - name: نصب وابستگی‌های آزمون
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest certifi arabic-reshaper==3.0.0 python-bidi==0.4.2 tzdata
+
+      - name: آزمون موتور قدیمیِ حفظ‌شده
+        env:
+          PYTHONPATH: legacy_kivy
+        run: pytest -q legacy_kivy/tests
+
+      - name: آزمون پل Native و قابلیت‌های افزوده APEX
+        env:
+          PYTHONPATH: android/app/src/main/python
+        run: pytest -q tests
+
+      - name: بررسی نحو Python و JavaScript
+        run: |
+          python -m compileall -q android/app/src/main/python
+          node --check android/app/src/main/assets/webui/js/bridge.js
+          node --check android/app/src/main/assets/webui/js/market-feed.js
+          node --check android/app/src/main/assets/webui/js/app.js
+
+      - name: بررسی XML، نسخه و حفظ ماژول‌ها
+        run: |
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          root = Path('.')
+          for name in [
+              'android/app/src/main/AndroidManifest.xml',
+              'android/app/src/main/res/values/strings.xml',
+              'android/app/src/main/res/values/styles.xml',
+          ]:
+              ET.parse(root / name)
+          assert (root / 'VERSION.txt').read_text().strip() == '8.6.9'
+          gradle_file = (root / 'android/app/build.gradle').read_text()
+          activity_file = (root / 'android/app/src/main/java/org/kalvo/lab/kalvomax/MainActivity.kt').read_text()
+          strings_file = (root / 'android/app/src/main/res/values/strings.xml').read_text()
+          assert 'versionName "8.6.9"' in gradle_file and 'versionCode 869' in gradle_file
+          assert 'APP_VERSION = "8.6.9"' in activity_file
+          assert '<string name="app_name">KELVO Exchange</string>' in strings_file
+          assert "applicationIdSuffix '.native'" in gradle_file
+          legacy = root / 'legacy_kivy/apex'
+          native = root / 'android/app/src/main/python/apex'
+          legacy_files = {p.name for p in legacy.glob('*.py')}
+          native_files = {p.name for p in native.glob('*.py')}
+          native_only = {'nestapi_ai.py', 'apex_prompt.py'}
+          assert native_files == legacy_files | native_only, (legacy_files, native_files)
+          intentional = {
+              'storage.py', 'auto_trader.py', 'defaults.py', 'coarena_ai.py',
+              'boot_diagnostics.py', 'spot_auto.py', 'position_manager.py', 'news_intelligence.py', 'hybrid_ai.py',
+          }
+          for name in legacy_files - intentional:
+              assert (legacy / name).read_bytes() == (native / name).read_bytes(), name
+          auto_source = (native / 'auto_trader.py').read_text(encoding='utf-8')
+          assert 'MAX_LEVERAGE = 2.0' in auto_source
+          assert 'risk_pct = _stored_number("auto_risk_pct", 0.30, 0.10, 0.50)' in auto_source
+          ai_source = (native / 'nestapi_ai.py').read_text(encoding='utf-8')
+          prompt_source = (native / 'apex_prompt.py').read_text(encoding='utf-8')
+          assert 'https://open.nestapi.ir/apis-1/chat-ai' in ai_source
+          assert 'APEX_PROMPT_CHUNK_CHARS' in ai_source
+          assert 'MAX_QUERY_URL_CHARS' in ai_source
+          assert 'error.get("details")' in ai_source
+          for model in ('auto', 'gpt5', 'gpt4o', 'claude45', 'gemini3', 'grok41'):
+              assert f'"{model}"' in ai_source
+          assert 'APEX_SYSTEM_PROMPT' in prompt_source and 'You are APEX.' in prompt_source
+          manifest = (root / 'android/app/src/main/AndroidManifest.xml').read_text()
+          service = (root / 'android/app/src/main/java/org/kalvo/lab/kalvomax/KalvoAutoScanService.kt').read_text()
+          assert 'FOREGROUND_SERVICE_DATA_SYNC' in manifest and 'KalvoAutoScanService' in manifest
+          assert 'auto.paper_scan' in service and 'paper-ledger' in service
+          print(f'Validated {len(legacy_files) - len(intentional)} byte-identical shared modules, 9 intentional native extensions, and 2 native-only NestAPI/APEX modules.')
+          PY
+
+      - name: ساخت APK آزمایشی ARM64
+        run: gradle --no-daemon --stacktrace -p android clean :app:assembleDebug
+
+      - name: انتشار فایل APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: KELVO-Exchange-8.6.9-Android-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
